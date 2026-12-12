@@ -1,0 +1,98 @@
+//! Runtime coverage for fixed-amount targeted fan-out damage.
+//!
+//! CR 115.1a + CR 115.10a: only the first creature is a declared target;
+//! "each other" is a resolution-time population. CR 120.1 + CR 120.3: the
+//! chosen creature receives the primary damage event once, while the matching
+//! `DamageAll` population receives the secondary event.
+
+use engine::game::scenario::{GameScenario, P0, P1};
+use engine::game::scenario_db::GameScenarioDbExt;
+use engine::types::identifiers::ObjectId;
+use engine::types::mana::{ManaType, ManaUnit};
+use engine::types::phase::Phase;
+use engine::types::zones::Zone;
+
+use crate::support::shared_card_db;
+
+fn red_mana(count: usize) -> Vec<ManaUnit> {
+    (0..count)
+        .map(|_| ManaUnit::new(ManaType::Red, ObjectId(0), false, vec![]))
+        .collect()
+}
+
+fn target_board(scenario: &mut GameScenario) -> (ObjectId, ObjectId, ObjectId, ObjectId) {
+    let target = scenario
+        .add_creature(P1, "Target Bear", 1, 10)
+        .with_subtypes(vec!["Bear"])
+        .id();
+    let same_name = scenario
+        .add_creature(P1, "Target Bear", 1, 10)
+        .with_subtypes(vec!["Elf"])
+        .id();
+    let same_type = scenario
+        .add_creature(P1, "Other Bear", 1, 10)
+        .with_subtypes(vec!["Bear"])
+        .id();
+    let unrelated = scenario
+        .add_creature(P1, "Unrelated Elf", 1, 10)
+        .with_subtypes(vec!["Elf"])
+        .id();
+    (target, same_name, same_type, unrelated)
+}
+
+#[test]
+fn homing_lightning_damages_target_and_only_same_name_creatures() {
+    let db = shared_card_db().expect("printed card fixture");
+    let mut scenario = GameScenario::new();
+    scenario.at_phase(Phase::PreCombatMain);
+    let (target, same_name, same_type, unrelated) = target_board(&mut scenario);
+    let spell = scenario.add_real_card(P0, "Homing Lightning", Zone::Hand, db);
+    scenario.with_mana_pool(P0, red_mana(4));
+
+    let outcome = scenario.build().cast(spell).target_object(target).resolve();
+
+    assert_eq!(outcome.damage_marked(target), 4);
+    assert_eq!(outcome.damage_marked(same_name), 4);
+    assert_eq!(outcome.damage_marked(same_type), 0);
+    assert_eq!(outcome.damage_marked(unrelated), 0);
+}
+
+#[test]
+fn killer_damages_target_and_only_creatures_sharing_a_type() {
+    let db = shared_card_db().expect("printed card fixture");
+    let mut scenario = GameScenario::new();
+    scenario.at_phase(Phase::PreCombatMain);
+    let (target, same_name, same_type, unrelated) = target_board(&mut scenario);
+    let spell = scenario.add_real_card(P0, "Coward", Zone::Hand, db);
+    scenario.with_mana_pool(P0, red_mana(4));
+
+    let mut runner = scenario.build();
+    runner.state_mut().all_creature_types = vec!["Bear".into(), "Elf".into()];
+    let outcome = runner
+        .cast(spell)
+        .modal_back_face(true)
+        .target_object(target)
+        .resolve();
+
+    assert_eq!(outcome.damage_marked(target), 3);
+    assert_eq!(outcome.damage_marked(same_name), 0);
+    assert_eq!(outcome.damage_marked(same_type), 3);
+    assert_eq!(outcome.damage_marked(unrelated), 0);
+}
+
+#[test]
+fn izzet_staticaster_activation_targets_and_resolves_same_name_fanout() {
+    let db = shared_card_db().expect("printed card fixture");
+    let mut scenario = GameScenario::new();
+    scenario.at_phase(Phase::PreCombatMain);
+    let source = scenario.add_real_card(P0, "Izzet Staticaster", Zone::Battlefield, db);
+    let (target, same_name, same_type, unrelated) = target_board(&mut scenario);
+    let mut runner = scenario.build();
+
+    let outcome = runner.activate(source, 0).target_object(target).resolve();
+
+    assert_eq!(outcome.damage_marked(target), 1);
+    assert_eq!(outcome.damage_marked(same_name), 1);
+    assert_eq!(outcome.damage_marked(same_type), 0);
+    assert_eq!(outcome.damage_marked(unrelated), 0);
+}
